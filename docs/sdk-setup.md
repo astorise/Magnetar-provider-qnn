@@ -1,25 +1,46 @@
-# SDK setup
+# Qualcomm AI Runtime (QAIRT) SDK Setup
 
-The crate builds without any Qualcomm software. To discover real backends:
+The Qualcomm AI Runtime SDK is proprietary and is never stored in this repository or built into Git artifacts.
 
-1. Install QAIRT from Qualcomm under its own license terms. This repository
-   ships no SDK binaries, headers or firmware and must not.
-2. Point the Provider at the backend libraries for your target
-   (`libQnnHtp.so` etc.):
-   `export MAGNETAR_QNN_LIB_DIR=/abs/path/to/qairt/lib/<target>`
-   The directory must be absolute and not group/world-writable.
-3. Run `cargo test --test hardware -- --ignored` with
-   `MAGNETAR_QNN_HARDWARE=1` (see README).
+## 1. Required Runtime Libraries on Device (`arm64-v8a`)
 
-HTP on a device typically also needs the matching Hexagon skel libraries on
-the device; that is outside this crate and not verified here.
+For QAIRT `2.53.0.261127` on Snapdragon 8 Gen 3 (`SM8650`, Hexagon HTP `v75`), push these 7 libraries from `<QAIRT_SDK>/lib/aarch64-android` and `<QAIRT_SDK>/lib/hexagon-v75/unsigned` to `/data/local/tmp/qnn-libs` (verified with `llvm-readobj --needed-libs`: none depend on `libc++_shared.so`):
 
-## Required check before any hardware claim
+1. `libQnnHtp.so`
+2. `libQnnHtpPrepare.so`
+3. `libQnnHtpV75Stub.so`
+4. `libQnnGpu.so`
+5. `libQnnCpu.so`
+6. `libQnnSystem.so`
+7. `libQnnHtpV75Skel.so` (Hexagon `v75` unsigned CDSP skel)
 
-`src/ffi.rs` declares `Qnn_Version_t`, `Qnn_ApiVersion_t`, the leading fields
-of `QnnInterface_t` and the `QnnInterface_getProviders` signature from the
-public QNN C API **without access to the SDK headers**. On a machine with the
-SDK, compare them against `QnnInterface.h` / `QnnTypes.h` (field order,
-widths, `Qnn_ErrorHandle_t` width) and record the SDK version in
-`docs/compatibility.md`. Also confirm the core API major version that SDK
-reports and adjust `SUPPORTED_CORE_API_MAJOR` if it is not 2.
+Enforce `LoadPolicy` permissions on the device directory:
+
+```sh
+adb shell "chmod 755 /data/local/tmp/qnn-libs && chmod 644 /data/local/tmp/qnn-libs/*.so"
+```
+
+`LoadPolicy` rejects group- or world-writable directories (`0775` / `0777`).
+
+## 2. Environment Variables
+
+Set these when executing on device:
+
+```sh
+export MAGNETAR_QNN_HARDWARE=1
+export MAGNETAR_QNN_LIB_DIR=/data/local/tmp/qnn-libs
+export LD_LIBRARY_PATH=/data/local/tmp/qnn-libs
+export ADSP_LIBRARY_PATH="/data/local/tmp/qnn-libs;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
+```
+
+- `LD_LIBRARY_PATH` allows `dlopen` (`RTLD_NOW | RTLD_LOCAL`) to resolve `libQnnHtpPrepare.so` and `libQnnHtpV75Stub.so`.
+- `ADSP_LIBRARY_PATH` uses semicolon (`;`) separators and is required by Hexagon FastRPC so the CDSP loads `libQnnHtpV75Skel.so`.
+
+## 3. Host Compilation & Verification
+
+Host builds (`cargo build`, `cargo test`, `cargo clippy`, `cargo deny`) require **no Qualcomm SDK**:
+
+```powershell
+rustup target add aarch64-linux-android
+cargo test --locked --manifest-path providers/qnn/Cargo.toml
+```

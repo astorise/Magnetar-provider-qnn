@@ -1,32 +1,35 @@
 //! `QnnProvider`: one logical Provider, one Magnetar Device per QNN
 //! backend (HTP, GPU, CPU) that is actually present.
 //!
-//! # Status: discovery only
+//! - No backend found -> [`ProviderHealth::Unavailable`], zero Devices.
+//! - Backend(s) probed without an executable runtime surface (e.g. `MockSdk` or
+//!   discovery-only test libraries) -> [`ProviderHealth::Degraded`], Devices
+//!   registered with empty compute capabilities and zero Kernel advertisements.
+//! - Backend(s) loaded and initialized with a live QNN session ->
+//!   [`ProviderHealth::Available`], executable Devices, `KernelAdvertisement`s,
+//!   and [`ProviderExecutionApi`].
 //!
-//! Backends are discovered by loading their library and querying the QNN
-//! interface. There is no graph compilation, tensor movement or Kernel
-//! execution yet, so the Provider advertises **no Kernels** and returns no
-//! `ProviderExecutionApi`. Consequently:
-//!
-//! - no backend found -> [`ProviderHealth::Unavailable`], zero Devices;
-//! - backend(s) found -> their Devices, with [`ProviderHealth::Degraded`]:
-//!   hardware software is present but this Provider cannot execute on it.
-//!
-//! `new()` never fails for a missing SDK, driver or hardware.
+//! `new()` never fails for a missing SDK, driver, or hardware.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use magnetar_core::{
     ProviderBinding, ProviderHealth,
     device::{Device, DeviceDescriptor},
     provider_status::{HealthDiagnostic, HealthScope, HealthState, ProviderHealthReport},
 };
-use magnetar_provider_api::{Provider, ProviderError, ProviderMetadata, ProviderRegistry};
+use magnetar_kernel::kernel::KernelAdvertisement;
+use magnetar_provider_api::{
+    Provider, ProviderError, ProviderExecutionApi, ProviderMetadata, ProviderRegistry,
+};
 
 use crate::{
+    advertisements::qnn_kernel_advertisements,
     config::LoadPolicy,
-    device::qnn_device_descriptor,
+    device::{qnn_device_descriptor, qnn_executable_device_descriptor},
     engine::QnnEngine,
+    executor::QnnExecutor,
+    runtime::{BackendCapabilities, QnnBackendSession},
     sdk::{BackendProbe, DynamicQnnSdk, ProbeFailure, QnnSdk},
 };
 
@@ -39,17 +42,26 @@ pub fn qnn_provider_metadata() -> ProviderMetadata {
         QNN_PROVIDER_NAME,
         QNN_PROVIDER_VERSION,
         QNN_PROVIDER_VENDOR,
-        "Qualcomm QNN backend discovery (Hexagon HTP, Adreno GPU, CPU) -- no compute \
-         Kernels implemented yet (see this crate's own README)",
+        "Qualcomm QNN execution Provider (Hexagon HTP, Adreno GPU, Qualcomm CPU)",
     )
 }
 
-/// Outcome of probing one engine.
+/// Outcome of probing and optionally initializing one engine.
 #[derive(Clone, Debug)]
 pub enum BackendStatus {
+    Executable {
+        probe: BackendProbe,
+        capabilities: BackendCapabilities,
+        device: Arc<DeviceDescriptor>,
+    },
     Discovered {
         probe: BackendProbe,
         device: Arc<DeviceDescriptor>,
+    },
+    InitializationFailed {
+        probe: BackendProbe,
+        device: Arc<DeviceDescriptor>,
+        reason: String,
     },
     Unavailable {
         engine: QnnEngine,
@@ -60,7 +72,9 @@ pub enum BackendStatus {
 impl BackendStatus {
     pub fn engine(&self) -> QnnEngine {
         match self {
-            Self::Discovered { probe, .. } => probe.engine,
+            Self::Executable { probe, .. }
+            | Self::Discovered { probe, .. }
+            | Self::InitializationFailed { probe, .. } => probe.engine,
             Self::Unavailable { engine, .. } => *engine,
         }
     }
@@ -70,7 +84,7 @@ impl BackendStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendDiagnostic {
     pub engine: QnnEngine,
-    /// `"discovered"` or a [`ProbeFailure::code`].
+    /// `"executable"`, `"discovered"`, `"session-init-failed"`, or a [`ProbeFailure::code`].
     pub code: &'static str,
     pub message: String,
 }
@@ -78,6 +92,7 @@ pub struct BackendDiagnostic {
 pub struct QnnProvider {
     metadata: ProviderMetadata,
     backends: Vec<BackendStatus>,
+    executor: Option<Arc<QnnExecutor>>,
 }
 
 impl QnnProvider {
@@ -92,27 +107,69 @@ impl QnnProvider {
 
     /// Probes every engine through `sdk` (a mock in tests).
     pub fn with_sdk(sdk: &dyn QnnSdk) -> Self {
+        let mut sessions: BTreeMap<QnnEngine, Arc<QnnBackendSession>> = BTreeMap::new();
         let backends = QnnEngine::ALL
             .into_iter()
-            .map(|engine| match sdk.probe(engine) {
-                Ok(probe) => {
+            .map(|engine| match sdk.probe_executable(engine) {
+                Ok((probe, Some(iface))) => match QnnBackendSession::open(engine, iface) {
+                    Ok(session) => {
+                        let capabilities = session.capabilities();
+                        let device = Arc::new(qnn_executable_device_descriptor(
+                            &probe,
+                            &capabilities,
+                            QNN_PROVIDER_NAME,
+                        ));
+                        sessions.insert(engine, Arc::new(session));
+                        BackendStatus::Executable {
+                            probe,
+                            capabilities,
+                            device,
+                        }
+                    }
+                    Err(err) => {
+                        let device = Arc::new(qnn_device_descriptor(&probe, QNN_PROVIDER_NAME));
+                        BackendStatus::InitializationFailed {
+                            probe,
+                            device,
+                            reason: err.to_string(),
+                        }
+                    }
+                },
+                Ok((probe, None)) => {
                     let device = Arc::new(qnn_device_descriptor(&probe, QNN_PROVIDER_NAME));
                     BackendStatus::Discovered { probe, device }
                 }
                 Err(failure) => BackendStatus::Unavailable { engine, failure },
             })
             .collect();
+        let executor =
+            (!sessions.is_empty()).then(|| Arc::new(QnnExecutor::new(QNN_PROVIDER_NAME, sessions)));
         Self {
             metadata: qnn_provider_metadata(),
             backends,
+            executor,
         }
     }
 
-    /// Whether at least one backend was discovered.
+    /// Whether at least one backend was discovered (even if not executable).
     pub fn is_available(&self) -> bool {
-        self.backends
-            .iter()
-            .any(|b| matches!(b, BackendStatus::Discovered { .. }))
+        self.backends.iter().any(|b| {
+            matches!(
+                b,
+                BackendStatus::Executable { .. }
+                    | BackendStatus::Discovered { .. }
+                    | BackendStatus::InitializationFailed { .. }
+            )
+        })
+    }
+
+    /// Whether at least one backend initialized a live execution session.
+    pub fn is_executable(&self) -> bool {
+        self.executor.is_some()
+    }
+
+    pub fn executor(&self) -> Option<Arc<QnnExecutor>> {
+        self.executor.clone()
     }
 
     pub fn backends(&self) -> &[BackendStatus] {
@@ -123,11 +180,41 @@ impl QnnProvider {
         self.backends
             .iter()
             .map(|status| match status {
+                BackendStatus::Executable {
+                    probe,
+                    capabilities,
+                    ..
+                } => BackendDiagnostic {
+                    engine: probe.engine,
+                    code: "executable",
+                    message: match capabilities.htp_info {
+                        Some(htp) => format!(
+                            "executable (core API {}, arch v{}, soc {}, vtcm {} MB, caching={})",
+                            probe.core_api,
+                            htp.arch,
+                            htp.soc_model,
+                            htp.vtcm_mb,
+                            capabilities.supports_caching
+                        ),
+                        None => format!(
+                            "executable (core API {}, caching={})",
+                            probe.core_api, capabilities.supports_caching
+                        ),
+                    },
+                },
                 BackendStatus::Discovered { probe, .. } => BackendDiagnostic {
                     engine: probe.engine,
                     code: "discovered",
                     message: format!(
-                        "backend discovered (core API {}); execution not implemented",
+                        "backend discovered (core API {}); execution not initialized",
+                        probe.core_api
+                    ),
+                },
+                BackendStatus::InitializationFailed { probe, reason, .. } => BackendDiagnostic {
+                    engine: probe.engine,
+                    code: "session-init-failed",
+                    message: format!(
+                        "backend discovered (core API {}), session init failed: {reason}",
                         probe.core_api
                     ),
                 },
@@ -159,7 +246,9 @@ impl Provider for QnnProvider {
     }
 
     fn health(&self) -> ProviderHealth {
-        if self.is_available() {
+        if self.is_executable() {
+            ProviderHealth::Available
+        } else if self.is_available() {
             ProviderHealth::Degraded
         } else {
             ProviderHealth::Unavailable
@@ -173,10 +262,10 @@ impl Provider for QnnProvider {
             .diagnostics()
             .into_iter()
             .map(|d| {
-                let state = if d.code == "discovered" {
-                    HealthState::Degraded
-                } else {
-                    HealthState::Unavailable
+                let state = match d.code {
+                    "executable" => HealthState::Available,
+                    "discovered" | "session-init-failed" => HealthState::Degraded,
+                    _ => HealthState::Unavailable,
                 };
                 HealthDiagnostic::new(HealthScope::Device, state)
                     .with_code(format!("qnn.{}.{}", d.engine.as_str(), d.code))
@@ -190,28 +279,58 @@ impl Provider for QnnProvider {
         self.backends
             .iter()
             .filter_map(|status| match status {
-                BackendStatus::Discovered { device, .. } => Some(device.clone() as Arc<dyn Device>),
+                BackendStatus::Executable { device, .. }
+                | BackendStatus::Discovered { device, .. }
+                | BackendStatus::InitializationFailed { device, .. } => {
+                    Some(device.clone() as Arc<dyn Device>)
+                }
                 BackendStatus::Unavailable { .. } => None,
             })
             .collect()
     }
 
-    // `kernel_advertisements` and `execution_api` keep their `None`/empty
-    // defaults on purpose: nothing executable exists to advertise.
+    fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
+        self.backends
+            .iter()
+            .filter_map(|status| match status {
+                BackendStatus::Executable { probe, .. } => {
+                    Some(qnn_kernel_advertisements(probe.engine, QNN_PROVIDER_NAME))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
+        self.executor
+            .clone()
+            .map(|exec| exec as Arc<dyn ProviderExecutionApi>)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::MockSdk;
-    use magnetar_core::device::{DeviceId, DeviceType};
+    use crate::{device::qnn_device_id, mock::MockSdk};
+    use magnetar_core::{
+        DeviceBinding, ScheduledOperationId,
+        device::{DeviceId, DeviceType},
+    };
+    use magnetar_provider_api::{
+        ExecutionPlanId, ProviderCancellationOutcome, ProviderExecutionHandle,
+    };
+    use std::collections::BTreeSet;
 
     #[test]
     fn absent_sdk_is_unavailable_with_no_devices() {
         let provider = QnnProvider::with_sdk(&MockSdk::absent());
         assert!(!provider.is_available());
+        assert!(!provider.is_executable());
         assert_eq!(provider.health(), ProviderHealth::Unavailable);
         assert!(provider.devices().is_empty());
+        assert!(provider.kernel_advertisements().is_empty());
+        assert!(provider.execution_api().is_none());
         let diagnostics = provider.diagnostics();
         assert_eq!(diagnostics.len(), QnnEngine::ALL.len());
         assert!(diagnostics.iter().all(|d| d.code == "library-not-found"));
@@ -242,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn devices_do_not_claim_unproven_capabilities() {
+    fn discovery_only_devices_do_not_claim_unproven_capabilities() {
         let sdk = MockSdk::absent().with_backend(QnnEngine::Htp);
         let provider = QnnProvider::with_sdk(&sdk);
         let devices = provider.devices();
@@ -323,5 +442,40 @@ mod tests {
         assert_eq!(metadata.name, QNN_PROVIDER_NAME);
         assert!(!metadata.description.is_empty());
         assert!(metadata.compute_operation_schema_support.is_empty());
+    }
+
+    #[test]
+    fn kernel_stable_keys_are_unique_across_all_three_engines() {
+        let mut keys = BTreeSet::new();
+        let mut total = 0usize;
+        for engine in QnnEngine::ALL {
+            for adv in qnn_kernel_advertisements(engine, QNN_PROVIDER_NAME) {
+                total += 1;
+                assert!(
+                    keys.insert(adv.id.stable_key()),
+                    "duplicate KernelId::stable_key() across engines: {}",
+                    adv.id.stable_key()
+                );
+            }
+        }
+        assert!(total >= 39);
+        assert_eq!(keys.len(), total);
+    }
+
+    #[test]
+    fn executor_cancel_reports_unsupported_and_missing_session_errors() {
+        let executor = QnnExecutor::new(QNN_PROVIDER_NAME, BTreeMap::new());
+        let handle = ProviderExecutionHandle::new(
+            ScheduledOperationId::new(1),
+            ExecutionPlanId::new("plan-1"),
+            ProviderBinding::new(QNN_PROVIDER_NAME),
+            Some(DeviceBinding::new(qnn_device_id(QnnEngine::Htp, 0))),
+        );
+        assert_eq!(
+            executor.cancel(&handle).unwrap(),
+            ProviderCancellationOutcome::Unsupported
+        );
+        assert!(executor.status(&handle).is_err());
+        assert!(executor.complete(&handle).is_err());
     }
 }

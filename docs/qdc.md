@@ -1,78 +1,28 @@
-# Running on Qualcomm Device Cloud (QDC)
+# Qualcomm Device Cloud (QDC) & Self-Hosted ADB Runner
 
-Build on GitHub, run on the device: device hours are spent only executing
-prebuilt binaries.
+To test real Qualcomm NPU (`qnn:htp:0`), Adreno GPU (`qnn:gpu:0`), and QNN CPU (`qnn:cpu:0`) hardware without checking the QAIRT SDK into CI, this repository cross-compiles standalone Android test binaries and executes them on a device via [`scripts/run-on-device.sh`](../scripts/run-on-device.sh).
 
-## 1. Build the bundle
+## 1. Build Bundle ([`.github/workflows/build-qdc.yml`](../.github/workflows/build-qdc.yml))
 
-Run the **Build for Qualcomm Device Cloud** workflow (Actions tab, "Run
-workflow"; optionally set the Magnetar ref). It cross-compiles the unit tests
-and the `hardware` test for `aarch64-linux-android` (API 24) inside a
-Magnetar checkout and uploads the artifact `qnn-tests-aarch64-linux-android`
-(14 days). The bundle holds `unit-tests`, `hardware-tests`,
-`run-on-device.sh`, `SHA256SUMS` and `MANIFEST.txt` (provider and Magnetar
-SHAs, rustc). It contains no Qualcomm files.
+Checks out `astorise/Magnetar` and this crate (no `providers/cpu` sibling needed), cross-compiles `--release --target aarch64-linux-android --lib --test hardware`, and packages an artifact `qnn-tests-aarch64-linux-android` containing:
 
-The workflow cannot be dispatched from GitHub until it exists on the default
-branch; on pull requests it runs automatically when the crate changes.
+- `unit-tests` (`src/lib.rs` test binary, including ABI layout & `LoadPolicy` checks)
+- `hardware-tests` (`tests/hardware.rs` integration binary)
+- `run-on-device.sh`
+- `MANIFEST.txt` + `SHA256SUMS`
 
-## 2. Put the QNN libraries on the device
+## 2. Running on Device ([`scripts/run-on-device.sh`](../scripts/run-on-device.sh))
 
-The QAIRT SDK is licensed by Qualcomm and is not redistributed here. Copy the
-`aarch64-android` backend libraries you need (for HTP, `libQnnHtp.so` plus
-the Hexagon stub/skel libraries your SDK release requires for the device's
-DSP architecture) into one directory on the device, for example
-`/data/local/tmp/qnn-libs`. Keep it owner-writable only
-(`chmod 755`, not 775/777), otherwise the Provider refuses to load from it.
-Which skel files your chip needs comes from the SDK documentation; this
-repository has not verified that.
+Supports three `TRANSPORT` modes:
 
-## 3. Run
+- `TRANSPORT=adb` (default): uses an already connected ADB device (`SERIAL` optional arg) or automatically `adb connect`s and disconnects `ADB_TARGET` (e.g., over WireGuard or `kubectl port-forward`).
+- `TRANSPORT=ssh`: copies and runs on a device reachable over SSH (`SSH_TARGET`, `SSH_PORT`, `SSH_KEY`).
+- `TRANSPORT=local`: runs directly on a Qualcomm host/device without `adb` or `ssh`.
 
-With `adb` reaching the device (a QDC session that exposes adb, or a phone on
-USB):
+The runner automatically exports `LD_LIBRARY_PATH="$LIB_DIR"` and `ADSP_LIBRARY_PATH="$LIB_DIR;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"`, runs `unit-tests` and `hardware-tests --ignored --nocapture --test-threads=1`, detects any `SKIPPED` output, and writes `result.json` + logs under `results/<timestamp>/`.
 
-```bash
-unzip qnn-tests-aarch64-linux-android.zip -d bundle && cd bundle
-./run-on-device.sh /data/local/tmp/qnn-libs [adb-serial]
-```
+## 3. Manual Opt-In Workflows
 
-It verifies the checksums, records device facts, runs both suites under
-`/data/local/tmp/magnetar-qnn`, and writes
-`results/<timestamp>/{device.txt, unit-tests.log, hardware-tests.log, result.json}`.
-Exit code 0 means both suites passed.
-
-`hardware_discovery: passed` means a backend library loaded and answered
-`QnnInterface_getProviders`. It is **not** evidence that a graph ran on the
-HTP or GPU, and the support matrix only changes with the exact device,
-chipset, OS build, SDK version and the logs above.
-
-## What this does not do
-
-- It does not start or reserve a QDC session; that depends on how QDC exposes
-  your devices (this repository has not verified an API for it).
-- It does not install the SDK libraries.
-- Windows ARM64 devices are not covered yet (`aarch64-pc-windows-msvc` would
-  need a Windows build job and a PowerShell runner script).
-
-## Automated runs from GitHub Actions
-
-`.github/workflows/run-on-qdc.yml` builds the bundle and runs it over SSH on
-a QDC session that is already running. You (or anyone dispatching it) start
-the session in QDC ("SSH only") and pass its host, port, user and the
-device-side library directory as inputs.
-
-One-time setup, in this repository's settings:
-
-1. Create an environment named `qdc`, limited to the default branch.
-2. Add the secret `QDC_SSH_KEY` to it: the private key of a pair created
-   only for QDC (`ssh-keygen -t ed25519 -f qdc_key`); register `qdc_key.pub`
-   in QDC. Never put this key in chat, in the repository, or in a secret of a
-   repository that runs untrusted pull requests.
-
-Caveats: the host key is trusted on first use (sessions are short-lived), the
-session endpoint must be reachable from GitHub-hosted runners (not verified;
-if QDC restricts source IPs this needs a self-hosted runner), and results are
-uploaded as the `qdc-results` artifact. Device model/build properties are
-recorded only when `collect_device_info` is set, because QDC treats device
-information as confidential and artifacts of public repositories are public.
+- [`run-on-qdc.yml`](../.github/workflows/run-on-qdc.yml): downloads a `build-qdc.yml` bundle and executes via `TRANSPORT=ssh` on a QDC host.
+- [`hardware-qnn.yml`](../.github/workflows/hardware-qnn.yml): standalone Provider smoke tests on `[self-hosted, qualcomm-hardware]`.
+- `astorise/Magnetar/.github/workflows/android-qualcomm-smoke.yml`: full Android Qualcomm integration suite (`integration-tests/qnn-hardware`) on the Talos `[self-hosted, android-qualcomm]` ARC runner.

@@ -1,112 +1,63 @@
 # magnetar-provider-qnn
 
-An external Qualcomm execution Provider for the
-[Magnetar](https://github.com/astorise/Magnetar) local AI Runtime, built on
-the Qualcomm AI Runtime (QAIRT / QNN). One logical `QnnProvider`
-exposes one Magnetar `Device` per QNN backend that is actually present:
-Hexagon HTP (NPU), Adreno GPU and Qualcomm CPU.
+Qualcomm AI Runtime (QAIRT / QNN) execution `Provider` for Magnetar.
 
-## Status: Phase 1 -- lifecycle and discovery. No compute yet.
+One Magnetar `Provider` (`"qnn"`) exposing each live Qualcomm backend as its own Magnetar `Device`:
 
-| Capability | State |
-| --- | --- |
-| Trusted-path, run-time loading of QNN backend libraries | implemented, tested |
-| Per-backend discovery (`QnnInterface_getProviders`), version gate | implemented, tested against a locally compiled fake library and a mock |
-| One Device per backend (`qnn:htp:0`, `qnn:gpu:0`, `qnn:cpu:0`) | implemented, tested |
-| Structured, redacted per-backend diagnostics and health | implemented, tested |
-| Kernels, graph lowering, tensor movement, `ProviderExecutionApi` | **not implemented** |
-| Context cache, quantization, LLM path | **not implemented** |
-| Verification on real Qualcomm hardware | **none yet** |
+| Device | Engine | Hardware / Library | Precision |
+|---|---|---|---|
+| `qnn:htp:0` | `QnnEngine::Htp` | Hexagon Tensor Processor (`libQnnHtp.so`) | `QNN_PRECISION_FLOAT16` graph execution over `f32` I/O slots |
+| `qnn:gpu:0` | `QnnEngine::Gpu` | Adreno GPU (`libQnnGpu.so`) | FP32 |
+| `qnn:cpu:0` | `QnnEngine::Cpu` | Qualcomm CPU (`libQnnCpu.so`) | FP32 |
 
-What this means in practice:
+## Implementation Status (Phases 1–3 Complete)
 
-- With no SDK, no trusted directory or no backend library, the Provider is
-  `Unavailable` with zero Devices and a diagnostic per backend. It never
-  fabricates a Device.
-- With a backend found, its Device is registered and the Provider reports
-  `Degraded`: the software is present but this Provider cannot execute on it
-  yet. It advertises **no Kernels**, so Magnetar's Resolution Policy never
-  routes work to it.
-- Devices advertise no dtype, layout, memory class or capacity: none of that
-  has been proven by a query or a validated graph.
-- The QNN FFI declarations (`src/ffi.rs`) were written **without a QAIRT SDK
-  to compare against**. `docs/sdk-setup.md` lists the header check that must
-  pass on a machine with the SDK before any hardware claim. A successful
-  mock or fake-library run is not HTP/GPU evidence.
+- **Discovery & C ABI (`ffi.rs`, `sdk.rs`)**: `DynamicQnnSdk` validates `MAGNETAR_QNN_LIB_DIR` (`LoadPolicy`), opens each backend library with `RTLD_NOW | RTLD_LOCAL` (`NeverUnload`), queries `QnnInterface_getProviders`, and checks `major == 2`. All QNN 2.x struct sizes and field offsets are verified against QAIRT `2.53.0.261127` headers (`QNN_SDK_BUILD_ID = v2.53.0.261127142438`, core API `2.42.0`).
+- **Session Lifecycle & Execution (`runtime.rs`, `executor.rs`)**:
+  - `QnnBackendSession` initializes `QnnBackend`, queries `QnnProperty_hasCapability` and `QnnDevice_getPlatformInfo` (HTP SoC model, Hexagon arch, VTCM MB, cores, signed PD), creates a device handle and persistent `QnnContext`.
+  - `GraphBuilder` lowers Magnetar operators to `qti.aisw` QNN graphs, compiles and finalizes them once per `(QnnOpKind, input_shapes, output_shape)` key in an in-memory graph cache, and executes via `QnnGraph_execute`.
+  - Context binary caching (`compile_context_binary` / `execute_context_binary`) exports serialized backend graphs (verified on Hexagon HTP `v75`).
+  - `QnnExecutor` implements Magnetar's `ProviderExecutionApi` with `MemoryManager` admission/residency tracking, `KernelObservation` events, and strict Device routing (never falling back across QNN engines or to host Rust code).
+- **Kernel Advertisements (`advertisements.rs`)**: Advertises 13 operators per executable engine (39 kernels total across HTP, GPU, CPU): `add`, `mul`, `residual-add`, `matmul`, `matmul-bias`, `matmul-residual`, `rmsnorm` (optional weight + `weight_offset`), `softmax`, `silu`, `silu-mul`, `gelu` (tanh approximation matching `magnetar-provider-cpu`), `concat` (`axis=rows`), and `embedding` (optional `scale`).
 
-Not a "supported on Snapdragon X" claim of any kind; see
-`docs/support-matrix.md` (every row is `not tested`).
+## Verified Hardware Target & Test Split
 
-## Use
+- **Standalone provider crate (`Magnetar-provider-qnn`)**: builds cleanly without `magnetar-provider-cpu` or `magnetar-runtime`. `tests/hardware.rs` contains opt-in hardware discovery and strict-routing smoke tests.
+- **Full Magnetar integration tests (`Magnetar/integration-tests/qnn-hardware`)**: exercises `Runtime` registration alongside `ReferenceCpuProvider`, all 13 operators × 3 engines against `magnetar-provider-cpu`, heterogeneous CPU → HTP → GPU execution, SwiGLU Transformer MLP chaining, and HTP context binary caching. Orchestrated on `[self-hosted, android-qualcomm]` by `astorise/Magnetar` (`.github/workflows/android-qualcomm-smoke.yml`).
 
-The Provider is a built-in Magnetar Provider, like `providers/cuda` and
-`providers/npu`: the stable dynamic ABI does not yet expose the execution
-functions this Provider needs (see `docs/architecture.md`).
+End-to-end tests (`12` unit tests, `2` provider smoke tests, plus full `qnn-hardware` conformance across all 13 operators × 3 engines) passed on a live **Nubia Z60 Ultra (`NX721J`)**:
+- **SoC / NPU**: Qualcomm `SM8650` (Snapdragon 8 Gen 3, SoC model `57`), Hexagon HTP `v75`, `8 MB` VTCM, `1` core (`signed_pd_support = false`)
+- **OS / Kernel**: Android `14` (API `34`, `arm64-v8a`), Linux `6.1.145-android14-11-g11c274d0441f-ab14259673`
+- **QAIRT**: `2.53.0.261127` (core API `2.42.0`, HTP `5.53.0`, GPU `3.17.0`, CPU `1.1.0`)
 
-```rust
-use magnetar_provider_qnn::QnnProvider;
-use magnetar_provider_api::Provider;
+See:
+- [`docs/architecture.md`](docs/architecture.md)
+- [`docs/sdk-setup.md`](docs/sdk-setup.md)
+- [`docs/compatibility.md`](docs/compatibility.md)
+- [`docs/support-matrix.md`](docs/support-matrix.md)
+- [`docs/performance.md`](docs/performance.md)
+- [`docs/qdc.md`](docs/qdc.md)
+- [`docs/security.md`](docs/security.md)
 
-// Reads trusted directories from MAGNETAR_QNN_LIB_DIR.
-let provider = QnnProvider::new();
-for d in provider.diagnostics() {
-    println!("{:?}: {} - {}", d.engine, d.code, d.message);
-}
-let devices = provider.devices();
-```
+## Host & Device Testing
 
-`MAGNETAR_QNN_LIB_DIR` is a `PATH`-style list of absolute directories
-containing `libQnnHtp.so` / `libQnnGpu.so` / `libQnnCpu.so` (`Qnn*.dll` on
-Windows). Relative, missing or group/world-writable directories are rejected.
-No other location is searched.
-
-## Test
+Host builds never require the Qualcomm SDK:
 
 ```bash
-# From a Magnetar checkout with this repository at providers/qnn
 cargo fmt --manifest-path providers/qnn/Cargo.toml -- --check
 cargo clippy --locked --manifest-path providers/qnn/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path providers/qnn/Cargo.toml
 ```
 
-No Qualcomm SDK or hardware is needed. `tests/fake_sdk.rs` compiles a tiny C
-library with the system `cc` (skipped if absent, Linux only) to exercise the
-real `dlopen` path and each failure mapping.
-
-Hardware validation is opt-in and separate:
+On a Qualcomm Android device (via ADB or `scripts/run-on-device.sh`):
 
 ```bash
-MAGNETAR_QNN_HARDWARE=1 MAGNETAR_QNN_LIB_DIR=/path/to/qairt/lib \
-  cargo test --test hardware -- --ignored
+export LD_LIBRARY_PATH=/data/local/tmp/qnn-libs
+export ADSP_LIBRARY_PATH="/data/local/tmp/qnn-libs;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
+export MAGNETAR_QNN_HARDWARE=1
+export MAGNETAR_QNN_LIB_DIR=/data/local/tmp/qnn-libs
+./unit-tests --nocapture
+./hardware-tests --ignored --nocapture --test-threads=1
 ```
 
-Without the opt-in these tests print `SKIPPED`; they never pass by inference.
-
-## Documents
-
-- `docs/architecture.md` -- boundaries, lifecycle, why built-in.
-- `docs/compatibility.md` -- pinned Magnetar revision, toolchain, SDK status.
-- `docs/support-matrix.md` -- per device/OS/backend status.
-- `docs/sdk-setup.md` -- SDK setup, header verification, licensing caveats.
-- `docs/security.md` -- trusted loading, diagnostics redaction.
-- `docs/performance.md` -- benchmark method (no numbers yet).
-- `docs/qdc.md` -- cross-build on GitHub, run on Qualcomm Device Cloud.
-
-## Remaining roadmap
-
-Phases 2-5 of the implementation specification: a first executable operator
-on a real HTP target compared against Reference CPU, graph lowering and
-context cache, a Qwen inference slice, then Adreno/Windows ARM64/embedded.
-Each is blocked on hardware access and a QAIRT SDK, and none is claimed.
-
-## Continuous integration
-
-`.github/workflows/ci.yml` calls Magnetar's shared module workflow
-(`submodule-ci.yml`): formatting, Clippy with warnings denied, tests with the
-committed `Cargo.lock`, `cargo-deny`. The crate is built inside a Magnetar
-checkout at `providers/qnn`. `.github/workflows/hardware-qnn.yml`
-is manual and runs only on a runner labelled `qualcomm-hardware`.
-
-## License
-
-MIT. This repository contains no Qualcomm SDK binaries or headers.
+Without `MAGNETAR_QNN_HARDWARE=1`, the hardware tests report themselves `SKIPPED` cleanly.

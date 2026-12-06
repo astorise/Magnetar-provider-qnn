@@ -1,7 +1,10 @@
 name: Qualcomm hardware
 
-# Opt-in only: runs on a self-hosted runner that has a Qualcomm target and
-# the QAIRT runtime installed. Never triggered by pushes or pull requests.
+# Opt-in standalone Provider smoke test on a generic Qualcomm Linux/Android host.
+# Full Android Qualcomm integration tests (conformance against ReferenceCpu,
+# heterogeneous Runtime execution, SwiGLU MLP, and HTP context caching) live in
+# `astorise/Magnetar` (`.github/workflows/android-qualcomm-smoke.yml`) targeting
+# `[self-hosted, android-qualcomm]`.
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +21,8 @@ jobs:
     env:
       MAGNETAR_QNN_HARDWARE: "1"
       MAGNETAR_QNN_LIB_DIR: ${{ inputs.lib_dir }}
+      LD_LIBRARY_PATH: ${{ inputs.lib_dir }}
+      ADSP_LIBRARY_PATH: "${{ inputs.lib_dir }};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -28,6 +33,6 @@ jobs:
           path: magnetar-checkout
       - name: Place this crate inside the Magnetar checkout
         run: mv providers/qnn magnetar-checkout/providers/qnn
-      - name: Discovery on real hardware
+      - name: Provider smoke tests on real hardware
         working-directory: magnetar-checkout
-        run: cargo test --manifest-path providers/qnn/Cargo.toml --test hardware -- --ignored --nocapture
+        run: cargo test --release --locked --manifest-path providers/qnn/Cargo.toml --test hardware -- --ignored --nocapture --test-threads=1

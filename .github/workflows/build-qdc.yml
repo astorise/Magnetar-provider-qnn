@@ -83,7 +83,7 @@ jobs:
       - name: "Build the test binaries (they target a phone, so they are not run)"
         working-directory: magnetar
         run: |
-          cargo test --locked --no-run --target "$TARGET" \
+          cargo test --release --locked --no-run --target "$TARGET" \
             --manifest-path providers/qnn/Cargo.toml \
             --lib --test hardware --message-format=json \
             > "$RUNNER_TEMP/cargo.json"

@@ -48,6 +48,13 @@ pub struct BackendProbe {
     pub backend_api: QnnVersion,
 }
 
+/// Crate-internal probe result optionally carrying the static QNN
+/// execution vtable from a real `NeverUnload`ed backend library.
+pub(crate) struct ProbedBackend {
+    pub probe: BackendProbe,
+    pub iface: Option<&'static ffi::RawInterfaceV2>,
+}
+
 /// Why a backend is not available. Variants carry no path and no native
 /// error text, so they are safe to log and report as-is.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +131,14 @@ impl fmt::Display for ProbeFailure {
 /// Source of truth about which QNN backends exist.
 pub trait QnnSdk: Send + Sync {
     fn probe(&self, engine: QnnEngine) -> Result<BackendProbe, ProbeFailure>;
+
+    #[doc(hidden)]
+    fn probe_executable(
+        &self,
+        engine: QnnEngine,
+    ) -> Result<(BackendProbe, Option<&'static ffi::RawInterfaceV2>), ProbeFailure> {
+        self.probe(engine).map(|probe| (probe, None))
+    }
 }
 
 /// Loads QNN backend libraries from the directories a [`LoadPolicy`]
@@ -159,7 +174,10 @@ impl DynamicQnnSdk {
         })
     }
 
-    fn probe_path(engine: QnnEngine, path: &std::path::Path) -> Result<BackendProbe, ProbeFailure> {
+    fn probe_path(
+        engine: QnnEngine,
+        path: &std::path::Path,
+    ) -> Result<ProbedBackend, ProbeFailure> {
         // SAFETY: loading runs the library's initializers. Backend libraries
         // are trusted native code located only inside policy-approved
         // directories (`docs/security.md`).
@@ -171,11 +189,12 @@ impl DynamicQnnSdk {
             unsafe { library.get(ffi::GET_PROVIDERS_SYMBOL) }
                 .map_err(|_| ProbeFailure::SymbolMissing)?;
         // SAFETY: `get_providers` comes from the still-loaded `library`.
-        let result = unsafe { ffi::query_first_provider(*get_providers) };
+        let result = unsafe { ffi::query_first_interface(*get_providers) };
         // The library is never unloaded (`NeverUnload`, provider-loading-abi):
-        // backend code may keep threads or callbacks alive after a query.
+        // backend code may keep threads or callbacks alive after a query, and
+        // the returned `&'static RawInterfaceV2` lives inside its static data.
         std::mem::forget(library);
-        let raw = result.map_err(|error| match error {
+        let (raw, v2) = result.map_err(|error| match error {
             ffi::QueryError::Failed(handle) => ProbeFailure::InterfaceQueryFailed(handle),
             ffi::QueryError::NoProviders => ProbeFailure::NoInterfaceProviders,
             ffi::QueryError::Malformed => ProbeFailure::MalformedInterface,
@@ -184,20 +203,30 @@ impl DynamicQnnSdk {
         if core_api.major != SUPPORTED_CORE_API_MAJOR {
             return Err(ProbeFailure::IncompatibleCoreApi { found: core_api });
         }
-        Ok(BackendProbe {
+        let probe = BackendProbe {
             engine,
             provider_name: raw.provider_name,
             backend_id: raw.backend_id,
             core_api,
             backend_api: QnnVersion::from(raw.api_version.backend_api_version),
-        })
+        };
+        let iface = v2.has_execution_surface().then_some(v2);
+        Ok(ProbedBackend { probe, iface })
     }
 }
 
 impl QnnSdk for DynamicQnnSdk {
     fn probe(&self, engine: QnnEngine) -> Result<BackendProbe, ProbeFailure> {
+        self.probe_executable(engine).map(|(probe, _)| probe)
+    }
+
+    fn probe_executable(
+        &self,
+        engine: QnnEngine,
+    ) -> Result<(BackendProbe, Option<&'static ffi::RawInterfaceV2>), ProbeFailure> {
         let path = self.locate(engine)?;
-        std::panic::catch_unwind(|| Self::probe_path(engine, &path))
-            .unwrap_or(Err(ProbeFailure::Panicked))
+        let probed = std::panic::catch_unwind(|| Self::probe_path(engine, &path))
+            .unwrap_or(Err(ProbeFailure::Panicked))?;
+        Ok((probed.probe, probed.iface))
     }
 }

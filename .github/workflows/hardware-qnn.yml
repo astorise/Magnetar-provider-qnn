@@ -11,6 +11,11 @@ name: Qualcomm hardware
 # Where the runner lives decides `transport`:
 #   adb    the runner is a host machine with `adb` and the phone attached
 #   local  the runner runs on the Android device itself (bionic, aarch64)
+# Opt-in standalone Provider smoke test on a generic Qualcomm Linux/Android host.
+# Full Android Qualcomm integration tests (conformance against ReferenceCpu,
+# heterogeneous Runtime execution, SwiGLU MLP, and HTP context caching) live in
+# `astorise/Magnetar` (`.github/workflows/android-qualcomm-smoke.yml`) targeting
+# `[self-hosted, android-qualcomm]`.
 on:
   workflow_dispatch:
     inputs:
@@ -53,8 +58,13 @@ jobs:
   hardware:
     name: run on the device
     needs: build
-    runs-on: [self-hosted, android-qualcomm]
+    runs-on: [self-hosted, qualcomm-hardware]
     timeout-minutes: 30
+    env:
+      MAGNETAR_QNN_HARDWARE: "1"
+      MAGNETAR_QNN_LIB_DIR: ${{ inputs.lib_dir }}
+      LD_LIBRARY_PATH: ${{ inputs.lib_dir }}
+      ADSP_LIBRARY_PATH: "${{ inputs.lib_dir }};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
     steps:
       - name: Download the bundle
         uses: actions/download-artifact@v8
@@ -87,7 +97,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qnn-hardware-results
-          path: bundle/results/
-          if-no-files-found: warn
-          retention-days: 14
+          repository: astorise/Magnetar
+          path: magnetar-checkout
+      - name: Place this crate inside the Magnetar checkout
+        run: mv providers/qnn magnetar-checkout/providers/qnn
+      - name: Provider smoke tests on real hardware
+        working-directory: magnetar-checkout
+        run: cargo test --release --locked --manifest-path providers/qnn/Cargo.toml --test hardware -- --ignored --nocapture --test-threads=1

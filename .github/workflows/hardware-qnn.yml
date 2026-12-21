@@ -66,6 +66,13 @@ jobs:
       LD_LIBRARY_PATH: ${{ inputs.lib_dir }}
       ADSP_LIBRARY_PATH: "${{ inputs.lib_dir }};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
     steps:
+      - name: Clean the previous run's bundle
+        # A self-hosted workspace persists between dispatches: download-artifact
+        # merges into `bundle` and run-on-device.sh appends new timestamped
+        # results next to older ones, so a failed run could publish an earlier
+        # run's successful results. Start from an empty bundle every time.
+        run: rm -rf bundle
+
       - name: Download the bundle
         uses: actions/download-artifact@v8
         with:
@@ -97,10 +104,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          repository: astorise/Magnetar
-          path: magnetar-checkout
-      - name: Place this crate inside the Magnetar checkout
-        run: mv providers/qnn magnetar-checkout/providers/qnn
-      - name: Provider smoke tests on real hardware
-        working-directory: magnetar-checkout
-        run: cargo test --release --locked --manifest-path providers/qnn/Cargo.toml --test hardware -- --ignored --nocapture --test-threads=1
+          name: qnn-hardware-results
+          path: bundle/results
+          if-no-files-found: warn
